@@ -2,16 +2,7 @@
 Exception capture and reporting for Julia runtime.
 """
 
-struct CapturedVariable
-    name::String
-    type::String
-    value::String
-    is_null::Bool
-    is_truncated::Bool
-    children::Union{Dict{String, CapturedVariable}, Nothing}
-    array_elements::Union{Vector{CapturedVariable}, Nothing}
-    array_length::Union{Int, Nothing}
-end
+const MAX_VALUES = 1000
 
 struct StackFrame
     method_name::String
@@ -25,18 +16,19 @@ mutable struct ExceptionHandler
     config::AgentConfig
     connection::BackendConnection
     installed::Bool
+    captured::Vector{Tuple{Any, String}}
 end
 
 function ExceptionHandler(config::AgentConfig, connection::BackendConnection)
-    ExceptionHandler(config, connection, false)
+    ExceptionHandler(config, connection, false, Tuple{Any, String}[])
 end
 
 """
     install!(handler::ExceptionHandler)
 
 Installs the exception handler.
-Note: Julia doesn't have global exception handlers like other languages.
-We rely on manual capture.
+Julia has no global exception handler. An uncaught error of a script is read
+at process exit (`report_uncaught`).
 """
 function install!(handler::ExceptionHandler)
     if handler.installed
@@ -64,34 +56,63 @@ function uninstall!(handler::ExceptionHandler)
 end
 
 """
-    capture(handler::ExceptionHandler, error::Exception, context, local_vars)
+    capture(handler::ExceptionHandler, error, context, local_vars)
 
-Manually capture an exception with optional local variables.
+Capture an exception with optional local variables.
 """
-function capture(handler::ExceptionHandler, error::Exception,
+function capture(handler::ExceptionHandler, error,
                  context::Union{Dict, Nothing}=nothing,
-                 local_vars::Union{Dict, Nothing}=nothing)
-    if !should_sample(handler.config)
-        return
+                 local_vars::Union{Dict, Nothing}=nothing;
+                 backtrace=catch_backtrace())
+    try
+        if !should_sample(handler.config)
+            return
+        end
+
+        capture_data = create_capture(handler, error, context, backtrace)
+
+        # Capture provided local variables
+        if local_vars !== nothing
+            capture_data["local_variables"] = capture_variables(handler, local_vars)
+        end
+
+        push!(handler.captured, (error, capture_data["fingerprint"]))
+        length(handler.captured) > 100 && popfirst!(handler.captured)
+
+        send_exception!(handler.connection, capture_data)
+
+        if handler.config.debug
+            @info "[AIVory Monitor] Captured exception: $(typeof(error))"
+        end
+    catch e
+        if handler.config.debug
+            @warn "[AIVory Monitor] Capture error: $e"
+        end
     end
-
-    capture_data = create_capture(handler, error, context)
-
-    # Capture provided local variables
-    if local_vars !== nothing
-        capture_data["local_variables"] = capture_variables(handler, local_vars)
-    end
-
-    send_exception!(handler.connection, capture_data)
-
-    if handler.config.debug
-        @info "[AIVory Monitor] Captured exception: $(typeof(error))"
-    end
+    return
 end
 
-function create_capture(handler::ExceptionHandler, error::Exception,
-                       context::Union{Dict, Nothing}=nothing)::Dict{String, Any}
-    stack_trace = parse_stack_trace(error)
+"""
+    report_uncaught(handler::ExceptionHandler, stack)
+
+Captures the error that ends the process, if it was not captured before.
+"""
+function report_uncaught(handler::ExceptionHandler, stack)
+    isempty(stack) && return
+    error, bt = last(stack)
+    error isa LoadError && (error = error.error)
+    error isa InterruptException && return
+
+    fingerprint = calculate_fingerprint(error, parse_stack_trace(error, bt))
+    any(c -> c[1] === error && c[2] == fingerprint, handler.captured) && return
+
+    capture(handler, error; backtrace=bt)
+end
+
+function create_capture(handler::ExceptionHandler, error,
+                       context::Union{Dict, Nothing}=nothing,
+                       backtrace=catch_backtrace())::Dict{String, Any}
+    stack_trace = parse_stack_trace(error, backtrace)
     fingerprint = calculate_fingerprint(error, stack_trace)
 
     merged_context = merge(
@@ -123,18 +144,22 @@ function frame_to_dict(frame::StackFrame)::Dict{String, Any}
     return d
 end
 
-function capture_variables(handler::ExceptionHandler, vars::Dict, depth::Int=0)::Dict{String, Any}
+function capture_variables(handler::ExceptionHandler, vars::AbstractDict, depth::Int=0,
+                           budget::Ref{Int}=Ref(MAX_VALUES))::Dict{String, Any}
     result = Dict{String, Any}()
 
     for (name, value) in vars
-        result[string(name)] = capture_value_to_dict(handler, string(name), value, depth)
+        budget[] <= 0 && break
+        result[string(name)] = capture_value_to_dict(handler, string(name), value, depth, budget)
     end
 
     return result
 end
 
-function capture_value_to_dict(handler::ExceptionHandler, name::String, value, depth::Int)::Dict{String, Any}
+function capture_value_to_dict(handler::ExceptionHandler, name::String, value, depth::Int,
+                               budget::Ref{Int}=Ref(MAX_VALUES))::Dict{String, Any}
     config = handler.config
+    budget[] -= 1
 
     captured = Dict{String, Any}(
         "name" => name,
@@ -153,7 +178,7 @@ function capture_value_to_dict(handler::ExceptionHandler, name::String, value, d
         captured["value"] = string(value)
     elseif value isa AbstractString
         if length(value) > config.max_string_length
-            captured["value"] = value[1:config.max_string_length]
+            captured["value"] = first(value, config.max_string_length)
             captured["isTruncated"] = true
         else
             captured["value"] = value
@@ -170,20 +195,22 @@ function capture_value_to_dict(handler::ExceptionHandler, name::String, value, d
         captured["value"] = "$(typeof(value))($(length(value)))"
 
         if depth < config.max_capture_depth && length(value) <= config.max_collection_size
-            elements = CapturedVariable[]
-            for (i, item) in enumerate(value[1:min(length(value), config.max_collection_size)])
-                push!(elements, capture_value(handler, "[$i]", item, depth + 1))
+            elements = Any[]
+            for (i, item) in enumerate(value)
+                budget[] <= 0 && break
+                push!(elements, capture_value_to_dict(handler, "[$i]", item, depth + 1, budget))
             end
-            captured["arrayElements"] = [var_to_dict(e) for e in elements]
+            captured["arrayElements"] = elements
         end
-    elseif value isa Dict
+    elseif value isa AbstractDict
         captured["type"] = "Dict"
         captured["value"] = "Dict($(length(value)) entries)"
 
         if depth < config.max_capture_depth
             children = Dict{String, Any}()
             for (k, v) in Iterators.take(value, config.max_collection_size)
-                children[string(k)] = capture_value_to_dict(handler, string(k), v, depth + 1)
+                budget[] <= 0 && break
+                children[string(k)] = capture_value_to_dict(handler, string(k), v, depth + 1, budget)
             end
             if !isempty(children)
                 captured["children"] = children
@@ -195,14 +222,16 @@ function capture_value_to_dict(handler::ExceptionHandler, name::String, value, d
     else
         # Struct or other complex type
         captured["type"] = string(typeof(value))
-        captured["value"] = repr(value; context=:limit=>true)
+        # The type name only: repr would run show methods of the host
+        captured["value"] = string(nameof(typeof(value)))
 
         if depth < config.max_capture_depth && isstructtype(typeof(value))
             children = Dict{String, Any}()
             for field in fieldnames(typeof(value))
+                budget[] <= 0 && break
                 try
                     field_val = getfield(value, field)
-                    children[string(field)] = capture_value_to_dict(handler, string(field), field_val, depth + 1)
+                    children[string(field)] = capture_value_to_dict(handler, string(field), field_val, depth + 1, budget)
                 catch
                 end
             end
@@ -215,40 +244,11 @@ function capture_value_to_dict(handler::ExceptionHandler, name::String, value, d
     return captured
 end
 
-function capture_value(handler::ExceptionHandler, name::String, value, depth::Int)::CapturedVariable
-    dict = capture_value_to_dict(handler, name, value, depth)
-
-    CapturedVariable(
-        dict["name"],
-        dict["type"],
-        dict["value"],
-        dict["isNull"],
-        dict["isTruncated"],
-        get(dict, "children", nothing),
-        get(dict, "arrayElements", nothing),
-        get(dict, "arrayLength", nothing)
-    )
-end
-
-function var_to_dict(v::CapturedVariable)::Dict{String, Any}
-    d = Dict{String, Any}(
-        "name" => v.name,
-        "type" => v.type,
-        "value" => v.value,
-        "isNull" => v.is_null,
-        "isTruncated" => v.is_truncated
-    )
-    v.children !== nothing && (d["children"] = Dict(k => var_to_dict(c) for (k, c) in v.children))
-    v.array_elements !== nothing && (d["arrayElements"] = [var_to_dict(e) for e in v.array_elements])
-    v.array_length !== nothing && (d["arrayLength"] = v.array_length)
-    return d
-end
-
-function parse_stack_trace(error::Exception)::Vector{StackFrame}
+function parse_stack_trace(error, raw=catch_backtrace())::Vector{StackFrame}
     frames = StackFrame[]
 
     try
-        bt = catch_backtrace()
+        bt = raw
         if isempty(bt)
             bt = backtrace()
         end
@@ -289,7 +289,7 @@ function parse_stack_trace(error::Exception)::Vector{StackFrame}
     return frames
 end
 
-function calculate_fingerprint(error::Exception, stack_trace::Vector{StackFrame})::String
+function calculate_fingerprint(error, stack_trace::Vector{StackFrame})::String
     parts = [string(typeof(error))]
 
     added = 0

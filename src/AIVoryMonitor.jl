@@ -35,6 +35,7 @@ using Dates
 export init, capture_exception, set_context, set_user, shutdown, is_initialized
 
 include("config.jl")
+include("scrub.jl")
 include("backend_connection.jl")
 include("exception_handler.jl")
 
@@ -43,6 +44,7 @@ const _config = Ref{Union{AgentConfig, Nothing}}(nothing)
 const _connection = Ref{Union{BackendConnection, Nothing}}(nothing)
 const _handler = Ref{Union{ExceptionHandler, Nothing}}(nothing)
 const _initialized = Ref{Bool}(false)
+const _exit_hook = Ref{Bool}(false)
 
 """
     init(; kwargs...)
@@ -84,7 +86,12 @@ function init(; kwargs...)
 
     _initialized[] = true
 
-    @info "[AIVory Monitor] Agent v1.0.0 initialized (Julia $(VERSION))"
+    if !_exit_hook[]
+        _exit_hook[] = true
+        atexit(_at_exit)
+    end
+
+    @info "[AIVory Monitor] Agent v0.2.0 initialized (Julia $(VERSION))"
     @info "[AIVory Monitor] Environment: $(config.environment)"
 end
 
@@ -102,6 +109,30 @@ function capture_exception(error::Exception;
     end
 
     capture(_handler[], error, context, local_vars)
+end
+
+"""
+    flush(timeout = 3.0)
+
+Waits until all captured errors are sent, at most `timeout` seconds.
+Returns false if errors are still queued. Not exported: call `AIVoryMonitor.flush()`.
+"""
+function flush(timeout::Real=3.0)::Bool
+    connection = _connection[]
+    return connection === nothing ? true : flush_connection!(connection, timeout)
+end
+
+# Reports the uncaught error of a script, then sends what is queued.
+# Julia keeps its error output and exit code.
+function _at_exit()
+    _initialized[] || return
+    try
+        stack = isdefined(Base, :current_exceptions) ? Base.current_exceptions() : Base.catch_stack()
+        report_uncaught(_handler[], stack)
+        flush()
+    catch
+    end
+    return
 end
 
 """
@@ -151,6 +182,7 @@ function shutdown()
     end
 
     if _connection[] !== nothing
+        flush()
         disconnect!(_connection[])
     end
 

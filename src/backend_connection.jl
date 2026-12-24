@@ -2,94 +2,89 @@
 WebSocket connection to the AIVory backend.
 """
 
+const MAX_QUEUE = 100
+const MAX_BACKOFF = 60
+
 mutable struct BackendConnection
     config::AgentConfig
     ws::Union{HTTP.WebSockets.WebSocket, Nothing}
     authenticated::Bool
     reconnect_attempts::Int
-    max_reconnect_attempts::Int
     message_queue::Vector{String}
     connected::Bool
     receiver_task::Union{Task, Nothing}
-    heartbeat_task::Union{Task, Nothing}
-    heartbeat_running::Bool
+    stopped::Bool
+    queue_lock::ReentrantLock
+    send_lock::ReentrantLock
 end
 
 function BackendConnection(config::AgentConfig)
-    BackendConnection(
-        config,
-        nothing,
-        false,
-        0,
-        10,
-        String[],
-        false,
-        nothing,
-        nothing,
-        false
-    )
+    BackendConnection(config, nothing, false, 0, String[], false, nothing, false,
+                      ReentrantLock(), ReentrantLock())
 end
 
 """
     connect!(conn::BackendConnection)
 
-Connects to the backend WebSocket server.
+Starts the connection task. It reconnects until `disconnect!` or a rejected key.
 """
 function connect!(conn::BackendConnection)
-    if conn.connected
+    if conn.receiver_task !== nothing && !istaskdone(conn.receiver_task)
         return
     end
 
-    try
-        # Start WebSocket connection in a task
-        conn.receiver_task = @async begin
-            try
-                HTTP.WebSockets.open(conn.config.backend_url;
-                    headers = ["Authorization" => "Bearer $(conn.config.api_key)"]) do ws
-                    conn.ws = ws
-                    conn.connected = true
-                    conn.reconnect_attempts = 0
+    conn.stopped = false
+    conn.receiver_task = @async run_connection!(conn)
 
-                    if conn.config.debug
-                        @info "[AIVory Monitor] WebSocket connected"
-                    end
+    # Wait briefly for connection to establish
+    sleep(0.5)
+end
 
-                    # Authenticate
-                    authenticate!(conn)
+function run_connection!(conn::BackendConnection)
+    while !conn.stopped
+        try
+            HTTP.WebSockets.open(conn.config.backend_url;
+                headers = ["Authorization" => "Bearer $(conn.config.api_key)"],
+                connect_timeout = 10, retry = false) do ws
+                conn.ws = ws
+                conn.connected = true
 
-                    # Receive loop - use for loop over WebSocket which handles connection state
-                    try
-                        for msg in ws
-                            if msg !== nothing
-                                handle_message!(conn, String(msg))
-                            end
-                        end
-                    catch e
-                        if conn.config.debug && !(e isa EOFError || e isa HTTP.WebSockets.WebSocketError)
-                            @warn "[AIVory Monitor] Receive error: $e"
-                        end
-                    end
-                end
-            catch e
                 if conn.config.debug
-                    @warn "[AIVory Monitor] Connection error: $e"
+                    @info "[AIVory Monitor] WebSocket connected"
                 end
-            finally
-                conn.connected = false
-                conn.authenticated = false
-                schedule_reconnect!(conn)
+
+                # Authenticate
+                authenticate!(conn)
+
+                for msg in ws
+                    handle_message!(conn, String(msg))
+                    conn.stopped && break
+                end
+            end
+        catch e
+            if conn.config.debug
+                @warn "[AIVory Monitor] Connection error: $e"
             end
         end
 
-        # Wait briefly for connection to establish
-        sleep(0.5)
-
-    catch e
-        if conn.config.debug
-            @error "[AIVory Monitor] Connection error: $e"
-        end
-        schedule_reconnect!(conn)
+        conn.ws = nothing
+        conn.connected = false
+        conn.authenticated = false
+        wait_before_reconnect(conn)
     end
+end
+
+function wait_before_reconnect(conn::BackendConnection)
+    conn.stopped && return
+
+    delay = min(2^min(conn.reconnect_attempts, 6), MAX_BACKOFF)
+    conn.reconnect_attempts += 1
+
+    if conn.config.debug
+        @info "[AIVory Monitor] Reconnecting in $(delay)s (attempt $(conn.reconnect_attempts))"
+    end
+
+    timedwait(() -> conn.stopped, Float64(delay); pollint = 0.1)
 end
 
 """
@@ -98,32 +93,37 @@ end
 Disconnects from the backend.
 """
 function disconnect!(conn::BackendConnection)
-    conn.connected = false
+    conn.stopped = true
     conn.authenticated = false
 
-    # Cancel heartbeat task
-    stop_heartbeat!(conn)
-
-    if conn.ws !== nothing
-        try
-            close(conn.ws)
+    ws = conn.ws
+    if ws !== nothing
+        @async try
+            close(ws)
         catch
         end
-        conn.ws = nothing
     end
 
-    if conn.receiver_task !== nothing
-        try
-            # Cancel the task if possible
-            Base.throwto(conn.receiver_task, InterruptException())
-        catch
-        end
-        conn.receiver_task = nothing
+    task = conn.receiver_task
+    if task !== nothing && task !== current_task()
+        timedwait(() -> istaskdone(task), 1.0; pollint = 0.05)
     end
+    conn.connected = false
 
     if conn.config.debug
         @info "[AIVory Monitor] Disconnected"
     end
+end
+
+"""
+    flush_connection!(conn, timeout)
+
+Waits until all queued messages are sent. Returns false if some are still queued.
+"""
+function flush_connection!(conn::BackendConnection, timeout::Real)::Bool
+    isempty(conn.message_queue) && return true
+    timedwait(() -> isempty(conn.message_queue) || conn.stopped, Float64(timeout); pollint = 0.02)
+    return isempty(conn.message_queue)
 end
 
 """
@@ -153,6 +153,7 @@ function send_exception!(conn::BackendConnection, capture::Dict)
         @info "[AIVory Monitor] Sending exception payload with runtime=$(payload["runtime"])"
     end
 
+    message["payload"] = scrub(payload)
     send!(conn, JSON3.write(message))
 end
 
@@ -180,7 +181,7 @@ function authenticate!(conn::BackendConnection)
             "hostname" => conn.config.hostname,
             "runtime" => "julia",
             "runtime_version" => string(VERSION),
-            "agent_version" => "0.1.2",
+            "agent_version" => "0.2.0",
             "environment" => conn.config.environment
         ),
         "timestamp" => round(Int, time() * 1000)
@@ -207,13 +208,16 @@ function handle_message!(conn::BackendConnection, data::String)
 
         msg_type = get(message, :type, nothing)
 
-        if msg_type == "registered"
+        if msg_type == "heartbeat_ack"
+            # Known message, nothing to do
+        elseif msg_type == "registered"
             conn.authenticated = true
+            conn.reconnect_attempts = 0
             if conn.config.debug
                 @info "[AIVory Monitor] Agent registered"
             end
-            flush_queue!(conn)
             start_heartbeat!(conn)
+            @async send_queued!(conn)
         elseif msg_type == "error"
             payload = get(message, :payload, Dict())
             error_code = get(payload, :code, "")
@@ -222,7 +226,6 @@ function handle_message!(conn::BackendConnection, data::String)
             # Auth errors are not recoverable - stop reconnecting
             if error_code == "auth_error" || error_code == "invalid_api_key"
                 @error "[AIVory Monitor] Authentication failed, disabling reconnect"
-                conn.max_reconnect_attempts = 0
                 disconnect!(conn)
             end
         end
@@ -236,46 +239,44 @@ end
 function send!(conn::BackendConnection, msg_type::String, payload::Dict)
     message = Dict{String, Any}(
         "type" => msg_type,
-        "payload" => payload,
+        "payload" => scrub(payload),
         "timestamp" => round(Int, time() * 1000)
     )
     send!(conn, JSON3.write(message))
 end
 
 function send!(conn::BackendConnection, message::String)
-    if conn.ws !== nothing && conn.connected && conn.authenticated
-        try
-            HTTP.WebSockets.send(conn.ws, message)
-            if conn.config.debug
-                @info "[AIVory Monitor] Sent message"
-            end
-        catch e
-            if conn.config.debug
-                @warn "[AIVory Monitor] Send error: $e"
-            end
-            # Queue for later
-            push!(conn.message_queue, message)
-            if length(conn.message_queue) > 1000
-                popfirst!(conn.message_queue)
-            end
-        end
-    else
-        # Queue message for later
+    lock(conn.queue_lock) do
         push!(conn.message_queue, message)
-        if length(conn.message_queue) > 1000
-            popfirst!(conn.message_queue)
-        end
+        length(conn.message_queue) > MAX_QUEUE && popfirst!(conn.message_queue)
     end
+    conn.authenticated && @async send_queued!(conn)
+    return
 end
 
-function flush_queue!(conn::BackendConnection)
-    while !isempty(conn.message_queue) && conn.ws !== nothing && conn.connected
-        message = popfirst!(conn.message_queue)
-        try
-            HTTP.WebSockets.send(conn.ws, message)
-        catch
-            pushfirst!(conn.message_queue, message)
-            break
+# A message leaves the queue only after it was sent.
+function send_queued!(conn::BackendConnection)
+    lock(conn.send_lock) do
+        while conn.authenticated
+            ws = conn.ws
+            ws === nothing && break
+            message = lock(conn.queue_lock) do
+                isempty(conn.message_queue) ? nothing : first(conn.message_queue)
+            end
+            message === nothing && break
+            try
+                HTTP.WebSockets.send(ws, message)
+            catch e
+                if conn.config.debug
+                    @warn "[AIVory Monitor] Send error: $e"
+                end
+                break
+            end
+            lock(conn.queue_lock) do
+                if !isempty(conn.message_queue) && first(conn.message_queue) === message
+                    popfirst!(conn.message_queue)
+                end
+            end
         end
     end
 end
@@ -283,75 +284,28 @@ end
 """
     start_heartbeat!(conn::BackendConnection)
 
-Starts an async heartbeat task that sends a heartbeat every 30 seconds.
-Cancels any existing heartbeat before starting a new one.
+Starts an async task that sends a heartbeat every 30 seconds. It ends with its connection.
 """
 function start_heartbeat!(conn::BackendConnection)
-    # Cancel old heartbeat before starting new one
-    stop_heartbeat!(conn)
-
-    conn.heartbeat_running = true
-    conn.heartbeat_task = @async begin
+    ws = conn.ws
+    @async while true
+        sleep(30)
+        (conn.stopped || conn.ws !== ws) && break
+        message = Dict{String, Any}(
+            "type" => "heartbeat",
+            "payload" => Dict{String, Any}(
+                "timestamp" => round(Int, time() * 1000),
+                "agent_id" => conn.config.agent_id
+            ),
+            "timestamp" => round(Int, time() * 1000)
+        )
         try
-            while conn.heartbeat_running && conn.connected
-                sleep(30)
-                if !conn.heartbeat_running || !conn.connected
-                    break
-                end
-                payload = Dict{String, Any}(
-                    "timestamp" => round(Int, time() * 1000),
-                    "agent_id" => conn.config.agent_id
-                )
-                send!(conn, "heartbeat", payload)
-                if conn.config.debug
-                    @info "[AIVory Monitor] Heartbeat sent"
-                end
-            end
+            lock(() -> HTTP.WebSockets.send(ws, JSON3.write(message)), conn.send_lock)
         catch e
-            if conn.config.debug && !(e isa InterruptException)
+            if conn.config.debug
                 @warn "[AIVory Monitor] Heartbeat error: $e"
             end
+            break
         end
-    end
-
-    if conn.config.debug
-        @info "[AIVory Monitor] Heartbeat started (30s interval)"
-    end
-end
-
-"""
-    stop_heartbeat!(conn::BackendConnection)
-
-Stops the heartbeat task.
-"""
-function stop_heartbeat!(conn::BackendConnection)
-    conn.heartbeat_running = false
-    if conn.heartbeat_task !== nothing
-        try
-            Base.throwto(conn.heartbeat_task, InterruptException())
-        catch
-        end
-        conn.heartbeat_task = nothing
-    end
-end
-
-function schedule_reconnect!(conn::BackendConnection)
-    if conn.reconnect_attempts >= conn.max_reconnect_attempts
-        if conn.config.debug
-            @warn "[AIVory Monitor] Max reconnect attempts reached"
-        end
-        return
-    end
-
-    delay = min(2^conn.reconnect_attempts, 60)
-    conn.reconnect_attempts += 1
-
-    if conn.config.debug
-        @info "[AIVory Monitor] Reconnecting in $(delay)s (attempt $(conn.reconnect_attempts))"
-    end
-
-    @async begin
-        sleep(delay)
-        connect!(conn)
     end
 end

@@ -22,13 +22,13 @@ function AgentConfig(;
     backend_url::String = get(ENV, "AIVORY_BACKEND_URL", "wss://api.aivory.net/ws/agent"),
     environment::String = get(ENV, "AIVORY_ENVIRONMENT", "production"),
     sampling_rate::Float64 = parse(Float64, get(ENV, "AIVORY_SAMPLING_RATE", "1.0")),
-    max_capture_depth::Int = parse(Int, get(ENV, "AIVORY_MAX_DEPTH", "10")),
+    max_capture_depth::Int = parse(Int, get(ENV, "AIVORY_MAX_DEPTH", "3")),
     max_string_length::Int = parse(Int, get(ENV, "AIVORY_MAX_STRING_LENGTH", "1000")),
     max_collection_size::Int = parse(Int, get(ENV, "AIVORY_MAX_COLLECTION_SIZE", "100")),
     debug::Bool = get(ENV, "AIVORY_DEBUG", "false") == "true"
 )
     hostname = gethostname()
-    agent_id = "agent-$(string(time_ns(), base=16)[1:12])-$(string(uuid4())[1:8])"
+    agent_id = "agent-$(first(string(time_ns(), base=16), 12))-$(string(uuid4())[1:8])"
 
     if debug
         @info "[AIVory Monitor] Backend URL: $backend_url"
